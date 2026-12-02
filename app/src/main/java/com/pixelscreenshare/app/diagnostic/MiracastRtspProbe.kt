@@ -16,6 +16,7 @@ import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
@@ -27,10 +28,10 @@ import java.nio.charset.StandardCharsets
  */
 enum class RtspProbeState(val label: String) {
     IDLE("Detenido"),
-    LISTENING("Escuchando en TCP 7236 (esperando TV)..."),
-    CLIENT_CONNECTED("¡TV conectada! Negociando M1–M3..."),
-    M1_M2_OK("M1/M2 OK, consultando capacidades M3..."),
-    M3_SUCCESS("¡ÉXITO! TV respondió M1–M3 Miracast"),
+    LISTENING("Escuchando en TCP 7236 (esperando que el TV se conecte)..."),
+    CLIENT_CONNECTED("TCP entrante por Wi-Fi Direct. Negociando M1–M3..."),
+    M1_M2_OK("M1/M2 intercambiados, consultando capacidades M3..."),
+    M3_SUCCESS("El TV respondió M3 (capacidades recibidas). Sesión de video aún NO iniciada"),
     ERROR("Error al abrir servidor RTSP")
 }
 
@@ -81,24 +82,38 @@ class MiracastRtspProbe(
         _m3Capabilities.value = null
 
         serverJob = scope.launch {
+            // Referencia LOCAL al socket de este job: así el 'finally' de un job anterior
+            // nunca puede cerrar el socket de un servidor nuevo (condición de carrera).
+            var ss: ServerSocket? = null
             try {
-                val ss = ServerSocket().apply {
+                val bound = ServerSocket().apply {
                     reuseAddress = true
                     bind(InetSocketAddress(port))
                 }
-                serverSocket = ss
+                ss = bound
+                serverSocket = bound
                 _state.value = RtspProbeState.LISTENING
                 logger.success(
                     TAG,
-                    "Servidor RTSP escuchando en 0.0.0.0:$port. Esperando conexión entrante del TV..."
+                    "Servidor TCP escuchando en 0.0.0.0:$port. Solo se aceptarán conexiones " +
+                            "que lleguen por la interfaz Wi-Fi Direct (p2p*)."
                 )
 
-                while (isActive && !ss.isClosed) {
+                while (isActive && !bound.isClosed) {
                     val client = try {
-                        ss.accept()
+                        bound.accept()
                     } catch (e: SocketException) {
-                        if (ss.isClosed) break
+                        if (bound.isClosed) break
                         throw e
+                    }
+                    if (!isFromWifiDirect(client)) {
+                        logger.warning(
+                            TAG,
+                            "Conexión a $port IGNORADA desde ${client.remoteSocketAddress}: " +
+                                    "no llegó por Wi-Fi Direct (probablemente otro equipo de la red Wi-Fi de casa)."
+                        )
+                        closeQuietly(client)
+                        continue
                     }
                     activeClientSocket = client
                     handleClientConnection(client)
@@ -116,10 +131,12 @@ class MiracastRtspProbe(
                 _state.value = RtspProbeState.ERROR
                 logger.error(TAG, "Error en servidor TCP $port: ${e.javaClass.simpleName}: ${e.message}")
             } finally {
-                closeQuietly(serverSocket)
-                serverSocket = null
-                if (_state.value == RtspProbeState.LISTENING) {
-                    _state.value = RtspProbeState.IDLE
+                closeQuietly(ss)
+                if (ss != null && serverSocket === ss) {
+                    serverSocket = null
+                    if (_state.value == RtspProbeState.LISTENING) {
+                        _state.value = RtspProbeState.IDLE
+                    }
                 }
             }
         }
@@ -135,12 +152,23 @@ class MiracastRtspProbe(
         activeClientSocket = null
         closeQuietly(serverSocket)
         serverSocket = null
-        if (_state.value != RtspProbeState.M3_SUCCESS) {
-            _state.value = RtspProbeState.IDLE
-        } else {
-            _state.value = RtspProbeState.IDLE
-        }
+        _state.value = RtspProbeState.IDLE
         logger.info(TAG, "Servidor RTSP detenido.")
+    }
+
+    /**
+     * true si la conexión entró por una interfaz Wi-Fi Direct (p2p0, p2p-wlan0-0, etc.)
+     * o desde la subred típica de Wi-Fi Direct en Android (192.168.49.x).
+     */
+    private fun isFromWifiDirect(socket: Socket): Boolean {
+        val localIfName = try {
+            socket.localAddress?.let { NetworkInterface.getByInetAddress(it)?.name }
+        } catch (_: Exception) {
+            null
+        }
+        if (localIfName?.startsWith("p2p", ignoreCase = true) == true) return true
+        val remoteIp = socket.inetAddress?.hostAddress.orEmpty()
+        return remoteIp.startsWith("192.168.49.")
     }
 
     /**
@@ -192,7 +220,7 @@ class MiracastRtspProbe(
         val remote = socket.remoteSocketAddress?.toString() ?: "desconocido"
         _connectedRemote.value = remote
         _state.value = RtspProbeState.CLIENT_CONNECTED
-        logger.success(TAG, "¡CONEXIÓN ENTRANTE DETECTADA en puerto 7236 desde $remote!")
+        logger.success(TAG, "CONEXIÓN TCP ENTRANTE por Wi-Fi Direct en puerto 7236 desde $remote (aún no es sesión RTSP).")
 
         try {
             socket.tcpNoDelay = true
@@ -258,7 +286,7 @@ class MiracastRtspProbe(
                             _state.value = RtspProbeState.M3_SUCCESS
                             logger.success(
                                 TAG,
-                                "¡PRUEBA SUPERADA! El Samsung respondió M3 con sus capacidades Miracast."
+                                "El TV respondió M3 con sus capacidades WFD. (Falta M4–M7 para iniciar video.)"
                             )
                             break
                         }

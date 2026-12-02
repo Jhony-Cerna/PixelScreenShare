@@ -1,8 +1,10 @@
 package com.pixelscreenshare.app.diagnostic
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.media.projection.MediaProjectionManager
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -47,6 +49,13 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.pixelscreenshare.app.dlna.DlnaCastPhase
+import com.pixelscreenshare.app.dlna.DlnaRenderer
+import com.pixelscreenshare.app.dlna.DlnaUiState
+import com.pixelscreenshare.app.streaming.MirrorPhase
+import com.pixelscreenshare.app.streaming.MirrorUiState
+import com.pixelscreenshare.app.streaming.StreamContainer
+import com.pixelscreenshare.app.streaming.WebQualityPreset
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -61,6 +70,7 @@ fun DiagnosticScreen(
     val thisDeviceSummary by viewModel.thisDeviceSummary.collectAsState()
     val peers by viewModel.peers.collectAsState()
     val connection by viewModel.connection.collectAsState()
+    val connectStatus by viewModel.connectStatus.collectAsState()
     val rtspState by viewModel.rtspState.collectAsState()
     val rtspRemote by viewModel.rtspRemote.collectAsState()
     val m3Capabilities by viewModel.m3Capabilities.collectAsState()
@@ -68,11 +78,23 @@ fun DiagnosticScreen(
     val hasNearbyPermission by viewModel.hasNearbyPermission.collectAsState()
     val hasLocalNetworkPermission by viewModel.hasLocalNetworkPermission.collectAsState()
     val selectedGroupOwnerMode by viewModel.selectedGroupOwnerMode.collectAsState()
+    val dlnaRenderers by viewModel.dlnaRenderers.collectAsState()
+    val dlnaState by viewModel.dlnaState.collectAsState()
+    val mirrorState by viewModel.mirrorState.collectAsState()
+    val selectedStreamContainer by viewModel.selectedStreamContainer.collectAsState()
+    val selectedWebQuality by viewModel.selectedWebQuality.collectAsState()
+    val hasAudioPermission by viewModel.hasAudioPermission.collectAsState()
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
         viewModel.onPermissionsResult(results)
+    }
+
+    val screenCaptureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        viewModel.onScreenCapturePermissionResult(result.resultCode, result.data)
     }
 
     val allPermissionsGranted = hasNearbyPermission && hasLocalNetworkPermission
@@ -88,7 +110,7 @@ fun DiagnosticScreen(
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "Diagnóstico Miracast (Etapa 0)",
+                            text = "Etapa 1B — Transmisión DLNA + Diagnóstico P2P",
                             style = MaterialTheme.typography.labelMedium
                         )
                     }
@@ -125,6 +147,51 @@ fun DiagnosticScreen(
                 )
             }
 
+            // 1a. Modo Web Ultra-Rápido (< 1 s en el navegador del Samsung UN32J4300DG)
+            item {
+                WebMirrorCard(
+                    mirrorState = mirrorState,
+                    selectedQuality = selectedWebQuality,
+                    hasAudioPermission = hasAudioPermission,
+                    hasLocalNetworkPermission = hasLocalNetworkPermission,
+                    onSelectQuality = { viewModel.selectWebQuality(it) },
+                    onRequestAudioPermission = {
+                        permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                    },
+                    onStartWebMirror = {
+                        viewModel.prepareWebScreenMirror()
+                        val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                        screenCaptureLauncher.launch(mpm.createScreenCaptureIntent())
+                    },
+                    onStopWebMirror = { viewModel.stopLiveScreenMirror() },
+                    onCopyUrl = { url ->
+                        copyToClipboard(context, url)
+                        Toast.makeText(context, "URL copiada: $url", Toast.LENGTH_SHORT).show()
+                    }
+                )
+            }
+
+            // 1b. Etapa 1 — Transmisión DLNA en vivo (Samsung MediaRenderer sin root)
+            item {
+                DlnaTestCard(
+                    dlnaState = dlnaState,
+                    mirrorState = mirrorState,
+                    selectedContainer = selectedStreamContainer,
+                    renderers = dlnaRenderers,
+                    hasLocalNetworkPermission = hasLocalNetworkPermission,
+                    onSelectContainer = { viewModel.selectStreamContainer(it) },
+                    onDiscover = { viewModel.discoverDlnaRenderers() },
+                    onStartLiveMirror = { renderer ->
+                        viewModel.prepareLiveScreenMirror(renderer)
+                        val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                        screenCaptureLauncher.launch(mpm.createScreenCaptureIntent())
+                    },
+                    onStopLiveMirror = { viewModel.stopLiveScreenMirror() },
+                    onSendTestImage = { viewModel.sendTestImageToTv(it) },
+                    onStopPlayback = { viewModel.stopDlnaPlayback(it) }
+                )
+            }
+
             // 2. Controles de prueba
             item {
                 ControlsCard(
@@ -136,6 +203,14 @@ fun DiagnosticScreen(
                     onToggleRtsp = { viewModel.toggleRtspServer() },
                     onStartDiscovery = { viewModel.startDiscovery() },
                     onStopDiscovery = { viewModel.stopDiscovery() }
+                )
+            }
+
+            // 2b. Estado de la conexión Wi-Fi Direct solicitada
+            item {
+                ConnectionStatusCard(
+                    status = connectStatus,
+                    onCancel = { viewModel.cancelPendingConnection() }
                 )
             }
 
@@ -187,6 +262,8 @@ fun DiagnosticScreen(
                 items(peers, key = { it.deviceAddress }) { peer ->
                     PeerCard(
                         peer = peer,
+                        connectEnabled = allPermissionsGranted &&
+                                !connectStatus.phase.isBusy && !connection.isConnected,
                         onConnect = { viewModel.connectToPeer(peer) }
                     )
                 }
@@ -389,6 +466,383 @@ private fun ControlsCard(
 }
 
 @Composable
+private fun WebMirrorCard(
+    mirrorState: MirrorUiState,
+    selectedQuality: WebQualityPreset,
+    hasAudioPermission: Boolean,
+    hasLocalNetworkPermission: Boolean,
+    onSelectQuality: (WebQualityPreset) -> Unit,
+    onRequestAudioPermission: () -> Unit,
+    onStartWebMirror: () -> Unit,
+    onStopWebMirror: () -> Unit,
+    onCopyUrl: (String) -> Unit
+) {
+    val isAnyMirrorActive = mirrorState.phase == MirrorPhase.STARTING || mirrorState.phase == MirrorPhase.STREAMING
+    val isWebActive = isAnyMirrorActive && mirrorState.isWebMode
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = if (isWebActive) Color(0xFF1B5E20) else MaterialTheme.colorScheme.tertiaryContainer
+        )
+    ) {
+        val textColor = if (isWebActive) Color.White else MaterialTheme.colorScheme.onTertiaryContainer
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "Modo Web Ultra-Rápido (< 1 s · HD + Audio TV)",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = textColor
+            )
+            Text(
+                text = if (isWebActive) {
+                    mirrorState.detail ?: "Servidor Web HD + Audio activo."
+                } else {
+                    "Abre la URL en el Navegador Web de tu Samsung UN32J4300DG y pulsa Audio WAV o AAC en el TV."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = textColor
+            )
+
+            if (!isWebActive) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    WebQualityPreset.entries.forEach { preset ->
+                        FilterChip(
+                            selected = selectedQuality == preset,
+                            onClick = { onSelectQuality(preset) },
+                            enabled = !isAnyMirrorActive,
+                            label = { Text(preset.label) }
+                        )
+                    }
+                }
+
+                if (!hasAudioPermission) {
+                    FilledTonalButton(
+                        onClick = onRequestAudioPermission,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("1. Permitir audio interno hacia el TV")
+                    }
+                } else {
+                    Text(
+                        text = "Audio interno hacia el TV: CONCEDIDO",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFF2E7D32)
+                    )
+                }
+            }
+
+            if (isWebActive && !mirrorState.streamUrl.isNullOrBlank()) {
+                val url = mirrorState.streamUrl
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = Color.Black.copy(alpha = 0.35f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = url,
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold
+                            ),
+                            color = Color(0xFF86EFAC)
+                        )
+                        Text(
+                            text = "Si el navegador del TV no actualiza la imagen, abre: $url/fast",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.White.copy(alpha = 0.85f)
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { onCopyUrl(url) },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Copiar URL", color = Color.White)
+                    }
+                    OutlinedButton(
+                        onClick = onStopWebMirror,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Detener Web", color = Color.White)
+                    }
+                }
+            } else {
+                Button(
+                    onClick = onStartWebMirror,
+                    enabled = hasLocalNetworkPermission && !isAnyMirrorActive,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Iniciar Modo Web (< 0.5 s)")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DlnaTestCard(
+    dlnaState: DlnaUiState,
+    mirrorState: MirrorUiState,
+    selectedContainer: StreamContainer,
+    renderers: List<DlnaRenderer>,
+    hasLocalNetworkPermission: Boolean,
+    onSelectContainer: (StreamContainer) -> Unit,
+    onDiscover: () -> Unit,
+    onStartLiveMirror: (DlnaRenderer) -> Unit,
+    onStopLiveMirror: () -> Unit,
+    onSendTestImage: (DlnaRenderer) -> Unit,
+    onStopPlayback: (DlnaRenderer) -> Unit
+) {
+    val isBusy = dlnaState.phase == DlnaCastPhase.DISCOVERING || dlnaState.phase == DlnaCastPhase.SENDING
+    val isMirrorActive = mirrorState.phase == MirrorPhase.STARTING || mirrorState.phase == MirrorPhase.STREAMING
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "Etapa 1 — Transmisión DLNA (Samsung MediaRenderer)",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold
+            )
+
+            Text(
+                text = "Contenedor de video en vivo (prueba FLV o MKV para menor lag):",
+                style = MaterialTheme.typography.bodySmall
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                StreamContainer.entries.forEach { container ->
+                    FilterChip(
+                        selected = selectedContainer == container,
+                        onClick = { onSelectContainer(container) },
+                        enabled = !isMirrorActive,
+                        label = { Text(container.shortLabel) }
+                    )
+                }
+            }
+
+            // Estado de transmisión en vivo (1B)
+            if (mirrorState.phase != MirrorPhase.IDLE || mirrorState.detail != null) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = when (mirrorState.phase) {
+                        MirrorPhase.STREAMING -> Color(0xFF1B5E20)
+                        MirrorPhase.ERROR -> MaterialTheme.colorScheme.errorContainer
+                        else -> MaterialTheme.colorScheme.secondaryContainer
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    val textColor = when (mirrorState.phase) {
+                        MirrorPhase.STREAMING -> Color.White
+                        MirrorPhase.ERROR -> MaterialTheme.colorScheme.onErrorContainer
+                        else -> MaterialTheme.colorScheme.onSecondaryContainer
+                    }
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "${mirrorState.phase.label}${mirrorState.targetTvName?.let { " -> $it" } ?: ""}",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Bold,
+                            color = textColor
+                        )
+                        mirrorState.detail?.let { detail ->
+                            Text(
+                                text = detail,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = textColor
+                            )
+                        }
+                        if (isMirrorActive) {
+                            OutlinedButton(
+                                onClick = onStopLiveMirror,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Detener transmisión en vivo", color = textColor)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Text(
+                text = dlnaState.phase.label,
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.Medium,
+                color = when (dlnaState.phase) {
+                    DlnaCastPhase.PLAYING -> Color(0xFF2E7D32)
+                    DlnaCastPhase.ERROR -> MaterialTheme.colorScheme.error
+                    else -> MaterialTheme.colorScheme.onSurface
+                }
+            )
+            dlnaState.detail?.let { detail ->
+                Text(
+                    text = detail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Button(
+                onClick = onDiscover,
+                enabled = hasLocalNetworkPermission && !isBusy,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    if (dlnaState.phase == DlnaCastPhase.DISCOVERING) {
+                        "Buscando TVs DLNA..."
+                    } else {
+                        "Buscar TVs DLNA (Wi-Fi / Wi-Fi Direct)"
+                    }
+                )
+            }
+
+            if (renderers.isNotEmpty()) {
+                HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                renderers.forEach { renderer ->
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "${renderer.friendlyName} (${renderer.modelName})",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "${renderer.host}:${renderer.port} · ${renderer.discoverySource}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Button(
+                                onClick = { onStartLiveMirror(renderer) },
+                                enabled = !isBusy && !isMirrorActive,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Transmitir pantalla EN VIVO (720p)")
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                FilledTonalButton(
+                                    onClick = { onSendTestImage(renderer) },
+                                    enabled = !isBusy && !isMirrorActive,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Enviar imagen")
+                                }
+                                OutlinedButton(
+                                    onClick = { onStopPlayback(renderer) },
+                                    enabled = !isBusy,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Detener TV")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConnectionStatusCard(
+    status: P2pConnectStatus,
+    onCancel: () -> Unit
+) {
+    val (containerColor, contentColor) = when (status.phase) {
+        P2pConnectPhase.CONNECTED -> Color(0xFF1B5E20) to Color.White
+        P2pConnectPhase.FAILED -> MaterialTheme.colorScheme.errorContainer to
+                MaterialTheme.colorScheme.onErrorContainer
+        P2pConnectPhase.IDLE -> MaterialTheme.colorScheme.surfaceVariant to
+                MaterialTheme.colorScheme.onSurfaceVariant
+        else -> MaterialTheme.colorScheme.tertiaryContainer to
+                MaterialTheme.colorScheme.onTertiaryContainer
+    }
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = containerColor)
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = "Conexión Wi-Fi Direct: ${status.phase.name}",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = contentColor
+            )
+            Text(
+                text = status.phase.label,
+                style = MaterialTheme.typography.bodySmall,
+                color = contentColor
+            )
+            if (status.targetName != null) {
+                Text(
+                    text = "Destino: ${status.targetName} [${status.targetAddress ?: "-"}]" +
+                            if (status.maxAttempts > 0) " · Intento ${status.attempt}/${status.maxAttempts}" else "",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = contentColor
+                )
+            }
+            status.detail?.let { detail ->
+                Text(
+                    text = detail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = contentColor
+                )
+            }
+            if (status.phase.isBusy && status.phase != P2pConnectPhase.CANCELLING) {
+                OutlinedButton(
+                    onClick = onCancel,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Cancelar conexión pendiente", color = contentColor)
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ActiveConnectionCard(
     connection: P2pConnectionSnapshot,
     onProbeGroupOwner: () -> Unit,
@@ -462,7 +916,7 @@ private fun M3CapabilitiesCard(capabilities: String) {
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Text(
-                text = "¡COMPATIBLE! Capacidades Miracast (M3) del Samsung:",
+                text = "Capacidades WFD (respuesta M3) recibidas del TV — aún sin video:",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.Bold,
                 color = Color.White
@@ -481,6 +935,7 @@ private fun M3CapabilitiesCard(capabilities: String) {
 @Composable
 private fun PeerCard(
     peer: DiscoveredPeer,
+    connectEnabled: Boolean,
     onConnect: () -> Unit
 ) {
     Card(modifier = Modifier.fillMaxWidth()) {
@@ -505,7 +960,7 @@ private fun PeerCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                Button(onClick = onConnect) {
+                Button(onClick = onConnect, enabled = connectEnabled) {
                     Text("Conectar")
                 }
             }
